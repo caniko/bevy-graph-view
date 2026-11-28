@@ -5,19 +5,41 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Embeddable Bevy renderer for interactive temporal graphs"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [features]
 default = []
 windowed = ["dep:serde_json", "bevy/bevy_winit", "bevy/x11", "bevy/wayland", "bevy/mouse", "bevy/keyboard"]
+# Bevy 0.20.1's umbrella webgl2 feature resolves unpublished optional dev-tool
+# dependencies. Enable the same backend on the renderer crates used here.
+web = [
+    "dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:serde_json", "dep:web-time",
+    "bevy/web", "bevy/bevy_winit", "dep:bevy_render", "dep:bevy_core_pipeline",
+    "dep:bevy_pbr", "dep:bevy_post_process",
+]
 
 [dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [
     "std", "async_executor", "bevy_pbr", "bevy_post_process", "bevy_scene", "bevy_window",
 ] }
-crossbeam-channel = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 thiserror = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crossbeam-channel = "0.5"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy_core_pipeline = { version = "0.20.1", default-features = false, features = ["webgl"], optional = true }
+bevy_pbr = { version = "0.20.1", default-features = false, features = ["webgl"], optional = true }
+bevy_post_process = { version = "0.20.1", default-features = false, features = ["webgl"], optional = true }
+bevy_render = { version = "0.20.1", default-features = false, features = ["webgl"], optional = true }
+wasm-bindgen = { version = "=0.2.130", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", optional = true, features = ["Window", "Document", "Element", "HtmlCanvasElement", "WebGl2RenderingContext"] }
+web-time = { version = "1", optional = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -29,3 +51,11 @@ required-features = ["windowed"]
 
 [profile.dev]
 debug = 0
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

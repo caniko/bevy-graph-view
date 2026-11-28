@@ -4,6 +4,7 @@
 #[test]
 fn local_graph_limits_visible_hops() {
     let mut graph = GraphData::sample_temporal_demo();
+    let template = graph.edges[0].clone();
     graph.nodes.truncate(5);
     graph.edges = (0..4)
         .map(|i| GraphEdge {
@@ -14,6 +15,7 @@ fn local_graph_limits_visible_hops() {
             timestamp: None,
             weight: 1.0,
             directed: true,
+            ..template.clone()
         })
         .collect();
     let mut layout = Layout::new(graph, LayoutMode::Force3D);
@@ -116,10 +118,7 @@ impl Layout {
             .iter()
             .map(|e| Some((*ids.get(&e.from)?, *ids.get(&e.to)?)))
             .collect();
-        let mut times = graph
-            .nodes
-            .iter()
-            .filter_map(GraphNode::effective_timestamp);
+        let mut times = graph.nodes.iter().filter_map(GraphNode::timeline_timestamp);
         let (lo, hi) = times.next().map_or((0, 0), |t| {
             times.fold((t, t), |(lo, hi), t| (lo.min(t), hi.max(t)))
         });
@@ -127,7 +126,7 @@ impl Layout {
         let timeline = graph
             .nodes
             .iter()
-            .map(|node| match node.effective_timestamp() {
+            .map(|node| match node.timeline_timestamp() {
                 Some(t) if hi > lo => {
                     let ratio = (i128::from(t) - i128::from(lo)) as f64
                         / (i128::from(hi) - i128::from(lo)) as f64;
@@ -362,10 +361,16 @@ impl Layout {
                     .is_none_or(|g| node.group.as_ref() == Some(g))
         };
         let trail = time.window_secs.is_some() && time.playhead_ts.is_some();
+        let node_active = |node: &GraphNode| time.interval_active(node.valid_from, node.valid_to);
+        let edge_active = |edge: &GraphEdge| time.interval_active(edge.valid_from, edge.valid_to);
         for (i, node) in self.graph.nodes.iter().enumerate() {
             let timestamp = node.effective_timestamp();
             self.visible[i] = layer(node)
-                && (in_time(timestamp, time) || (trail && in_time(node.updated_ts, time)));
+                && node_active(node)
+                && (node.valid_from.is_some()
+                    || node.valid_to.is_some()
+                    || in_time(timestamp, time)
+                    || (trail && in_time(node.updated_ts, time)));
             self.search[i] =
                 self.search_rule
                     .matches(node, &self.connected_tags[i], self.degree[i] == 0);
@@ -392,10 +397,15 @@ impl Layout {
                             | EdgeKind::Cited
                             | EdgeKind::BatchContains
                     ))
-                    && in_time(edge.timestamp, time)
+                    && edge_active(edge)
+                    && (edge.valid_from.is_some()
+                        || edge.valid_to.is_some()
+                        || in_time(edge.timestamp, time))
                     && allows(&filter.visible_edge_kinds, &edge.kind)
                     && layer(&self.graph.nodes[a])
                     && layer(&self.graph.nodes[b])
+                    && node_active(&self.graph.nodes[a])
+                    && node_active(&self.graph.nodes[b])
                 {
                     self.visible[a] = true;
                     self.visible[b] = true;
@@ -412,7 +422,11 @@ impl Layout {
                 && self.visible[a]
                 && self.visible[b]
                 && allows(&filter.visible_edge_kinds, &edge.kind)
-                && (edge.timestamp.is_none() || in_time(edge.timestamp, time))
+                && edge_active(edge)
+                && (edge.valid_from.is_some()
+                    || edge.valid_to.is_some()
+                    || edge.timestamp.is_none()
+                    || in_time(edge.timestamp, time))
             {
                 self.visible_edges.push(i);
                 if selected == Some(a) && a != b {
@@ -828,6 +842,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn governance_intervals_precede_trail_and_adjacency() {
+        let mut graph = GraphData::sample_temporal_demo();
+        graph.nodes.truncate(3);
+        for node in &mut graph.nodes {
+            node.created_ts = Some(0);
+            node.updated_ts = None;
+        }
+        graph.nodes[1].valid_from = Some(10);
+        graph.nodes[1].valid_to = Some(20);
+        graph.edges = vec![
+            GraphEdge {
+                from: "n1".into(),
+                to: "n0".into(),
+                valid_from: Some(10),
+                valid_to: Some(20),
+                timestamp: Some(999),
+                kind: EdgeKind::RevisionOf,
+                ..graph.edges[0].clone()
+            },
+            GraphEdge {
+                from: "n1".into(),
+                to: "n2".into(),
+                timestamp: Some(20),
+                kind: EdgeKind::RevisionOf,
+                ..graph.edges[0].clone()
+            },
+        ];
+        let mut layout = Layout::new(graph, LayoutMode::Timeline3D);
+        let filter = GraphFilter::default();
+        for (playhead_ts, range, window_secs, nodes, edges) in [
+            (None, None, None, [true, true, true], vec![0, 1]),
+            (None, Some((0, 9)), None, [true, false, true], vec![]),
+            (
+                Some(10),
+                Some((0, 99)),
+                Some(1),
+                [true, true, false],
+                vec![0],
+            ),
+            (Some(19), None, Some(1), [true, true, false], vec![0]),
+            (Some(20), None, Some(1), [false, false, false], vec![]),
+            (Some(-1), None, None, [false, false, false], vec![]),
+        ] {
+            layout.filter(
+                &filter,
+                &TimeFilter {
+                    playhead_ts,
+                    range,
+                    window_secs,
+                    ..Default::default()
+                },
+                Some("n1"),
+            );
+            assert_eq!(layout.visible, nodes);
+            assert_eq!(layout.visible_edges, edges);
+            assert_eq!(layout.adjacency[1].len(), edges.len());
+        }
+    }
+
+    #[test]
     fn octree_agrees_with_direct_sum() {
         let points: Vec<_> = (0..400)
             .map(|i| fibonacci(i, 400) * (10.0 + (i % 17) as f32))
@@ -893,6 +967,7 @@ mod tests {
             playhead_ts: Some(t),
             window_secs: None,
             highlight_recent_secs: 100,
+            ..Default::default()
         };
         layout.filter(&GraphFilter::default(), &time, None);
         assert_eq!(layout.visible.iter().filter(|&&v| v).count(), 3);
@@ -919,6 +994,7 @@ mod tests {
             timestamp: Some(100),
             directed: true,
             weight: 1.0,
+            ..graph.edges[0].clone()
         }];
         let mut layout = Layout::new(graph, LayoutMode::Timeline3D);
         let time = TimeFilter {

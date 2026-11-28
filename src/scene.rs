@@ -4,10 +4,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::{
     asset::RenderAssetUsages,
-    camera::{CameraUpdateSystems, Hdr, RenderTarget, visibility::NoFrustumCulling},
+    camera::{CameraUpdateSystems, RenderTarget, visibility::NoFrustumCulling},
     color::{ColorToComponents, Mix},
-    core_pipeline::tonemapping::{DebandDither, Tonemapping},
-    light::AmbientLight,
+    core_pipeline::tonemapping::Tonemapping,
     mesh::{PrimitiveTopology, VertexAttributeValues},
     pbr::{DistanceFog, FogFalloff},
     post_process::bloom::{Bloom, BloomCompositeMode},
@@ -21,6 +20,11 @@ use crate::{
     layout::Layout,
     model::*,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::{camera::Hdr, core_pipeline::tonemapping::DebandDither, light::AmbientLight};
+
+const WEBGL: bool = cfg!(target_arch = "wasm32");
 
 /// A single graph scene. Install after Bevy's standard 3D rendering plugins.
 pub struct GraphViewPlugin;
@@ -70,6 +74,7 @@ pub struct GraphView {
     edge_fades: Vec<f32>,
     cluster_fades: Vec<f32>,
     fading: bool,
+    witness: Option<WitnessSpotlight>,
     stats: RenderStats,
     graph_initialized: bool,
     graph_changed: bool,
@@ -81,6 +86,9 @@ pub struct GraphView {
     camera_dirty: bool,
     projections_dirty: bool,
     shutdown: bool,
+    pub(crate) pause_when_inactive: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) reduced_motion: bool,
 }
 
 impl Default for GraphView {
@@ -107,6 +115,7 @@ impl Default for GraphView {
             edge_fades: vec![],
             cluster_fades: vec![],
             fading: false,
+            witness: None,
             stats: default(),
             graph_initialized: false,
             graph_changed: true,
@@ -118,6 +127,9 @@ impl Default for GraphView {
             camera_dirty: true,
             projections_dirty: true,
             shutdown: false,
+            pause_when_inactive: WEBGL,
+            #[cfg(target_arch = "wasm32")]
+            reduced_motion: false,
         }
     }
 }
@@ -160,6 +172,56 @@ impl GraphView {
         self.layout.mode
     }
 
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+    pub(crate) fn web_hud(&self, css_size: Vec2) -> serde_json::Value {
+        use serde_json::json;
+        let graph = &self.layout.graph;
+        let to_css = css_size / self.viewport;
+        let time = self.time.active_time();
+        let epoch = graph.metadata.as_ref().and_then(|m| {
+            m.epochs
+                .iter()
+                .filter(|e| time.is_some_and(|t| e.time <= t))
+                .max_by_key(|e| e.time)
+        });
+        let selected = self.selected.as_deref().and_then(|id| {
+            let i = self.layout.index(id).filter(|&i| self.layout.visible[i])?;
+            let node = &graph.nodes[i];
+            let (completeness, configured, effective, drift) = node.state_at(&self.time);
+            let paths: Vec<_> = self
+                .witness
+                .iter()
+                .flat_map(|w| &w.paths)
+                .map(|&i| &graph.witness_paths[i])
+                .collect();
+            Some(json!({
+                "id": node.id, "label": node.label, "configured_summary": configured,
+                "effective_summary": effective, "completeness": completeness,
+                "drift": drift, "control_layer": node.control_layer, "witness_paths": paths,
+            }))
+        });
+        let labels: Vec<_> = self
+            .labels
+            .iter()
+            .take(24)
+            .filter_map(|label| {
+                let node = &graph.nodes[self.layout.index(&label.node_id)?];
+                let (completeness, _, _, drift) = node.state_at(&self.time);
+                Some(json!({
+                    "id": node.id, "label": node.label,
+                    "x": label.screen_x * to_css.x, "y": label.screen_y * to_css.y,
+                    "depth": label.depth, "selected": label.selected, "drift": drift,
+                    "completeness": completeness, "control_layer": node.control_layer,
+                    "opacity": label.color[3],
+                }))
+            })
+            .collect();
+        json!({
+            "labels": labels, "selected": selected, "time": time, "epoch": epoch,
+            "layout_mode": if self.layout.mode == LayoutMode::Timeline3D { "timeline" } else { "orbital" },
+        })
+    }
+
     fn dirty(&self) -> bool {
         self.positions_dirty
             || self.styles_dirty
@@ -168,6 +230,7 @@ impl GraphView {
             || self.camera_dirty
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn needs_frame(&self) -> bool {
         self.dirty() || self.fading || self.orbit.moving() || self.layout.active(&self.physics)
     }
@@ -199,7 +262,9 @@ impl GraphView {
     }
 
     pub(crate) fn set_viewport(&mut self, width: u32, height: u32, scale_factor: f32) {
-        let scale_factor = if scale_factor.is_nan() {
+        let scale_factor = if WEBGL && scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else if scale_factor.is_nan() {
             1.0
         } else {
             scale_factor.clamp(0.5, 4.0)
@@ -210,6 +275,7 @@ impl GraphView {
         self.scale_factor = scale_factor;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn scale_factor(&self) -> f32 {
         self.scale_factor
     }
@@ -261,6 +327,71 @@ impl GraphView {
     }
 
     fn update_spotlight(&mut self) {
+        self.witness = self.selected.as_deref().and_then(|id| {
+            let layout = &self.layout;
+            let selected = layout.index(id).filter(|&i| layout.visible[i])?;
+            let active =
+                |path: &&WitnessPath| self.time.interval_active(path.valid_from, path.valid_to);
+            let paths = &layout.graph.witness_paths;
+            let source = paths
+                .iter()
+                .filter(active)
+                .any(|path| path.source_node == id);
+            let incident_edges: HashSet<_> = if source {
+                HashSet::new()
+            } else {
+                layout
+                    .visible_edges
+                    .iter()
+                    .filter_map(|&i| {
+                        let (a, b) = layout.endpoints[i]?;
+                        if a == selected || b == selected {
+                            layout.graph.edges[i].id.as_deref()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let mut witness = WitnessSpotlight::default();
+            let mut edge_ids = HashSet::new();
+            for (i, path) in paths.iter().enumerate().filter(|(_, path)| {
+                active(path)
+                    && if source {
+                        path.source_node == id
+                    } else {
+                        path.target_nodes.iter().any(|target| target == id)
+                            || path
+                                .edge_ids
+                                .iter()
+                                .any(|edge| incident_edges.contains(edge.as_str()))
+                    }
+            }) {
+                witness.paths.push(i);
+                witness.nodes.extend(
+                    std::iter::once(&path.source_node)
+                        .chain(&path.target_nodes)
+                        .filter_map(|node| layout.index(node)),
+                );
+                edge_ids.extend(path.edge_ids.iter().map(String::as_str));
+            }
+            if witness.paths.is_empty() {
+                return None;
+            }
+            witness.nodes.insert(selected);
+            for &i in &layout.visible_edges {
+                if layout.graph.edges[i]
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| edge_ids.contains(id))
+                    && let Some((a, b)) = layout.endpoints[i]
+                {
+                    witness.edges.insert(i);
+                    witness.nodes.extend([a, b]);
+                }
+            }
+            Some(witness)
+        });
         self.layout.spotlight(
             self.hovered
                 .as_deref()
@@ -282,6 +413,8 @@ impl GraphView {
         let focused = focused_cluster(self);
         let amount = 1.0 - (-24.0 * dt.clamp(0.0, 0.05)).exp();
         let snap = self.graph_changed;
+        #[cfg(target_arch = "wasm32")]
+        let snap = snap || self.reduced_motion;
         let approach = |old: f32, goal: f32, epsilon: f32| {
             if snap || (goal - old).abs() < epsilon {
                 goal
@@ -395,18 +528,15 @@ impl GraphView {
     fn command(&mut self, command: GraphCommand) {
         match command {
             GraphCommand::SetGraph(graph) => {
-                let mut ids = HashSet::new();
-                if graph
-                    .nodes
-                    .iter()
-                    .any(|n| n.id.is_empty() || !ids.insert(&n.id))
-                {
-                    self.events.push_back(GraphEvent::Error(
-                        "graph node IDs must be nonempty and unique".into(),
-                    ));
+                if let Err(error) = graph.validate_ids() {
+                    self.events.push_back(GraphEvent::Error(error.into()));
                     return;
                 }
-                if self.selected.as_ref().is_some_and(|id| !ids.contains(id)) {
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| !graph.nodes.iter().any(|node| &node.id == id))
+                {
                     self.select(None);
                 }
                 self.hover(None);
@@ -483,8 +613,11 @@ impl GraphView {
                 display.link_opacity = bounded(display.link_opacity, 1.0, 0.0, 1.0);
                 display.text_fade_threshold = bounded(display.text_fade_threshold, 6.5, 0.0, 100.0);
                 self.layout.set_node_size_scale(display.node_size_scale);
+                let drift_changed = self.display.highlight_drift != display.highlight_drift;
+                self.styles_dirty |= drift_changed;
                 self.positions_dirty |= self.display.node_size_scale != display.node_size_scale;
-                self.edges_dirty |= self.display.curved_edges != display.curved_edges
+                self.edges_dirty |= drift_changed
+                    || self.display.curved_edges != display.curved_edges
                     || self.display.show_arrows != display.show_arrows
                     || self.display.link_opacity != display.link_opacity;
                 self.guides_dirty |= self.display.show_grid != display.show_grid;
@@ -538,6 +671,10 @@ impl GraphView {
                 }
             }
             GraphCommand::PointerMove { x, y } => self.pointer = Some(Vec2::new(x, y)),
+            GraphCommand::PointerLeave => {
+                self.pointer = None;
+                self.hover(None);
+            }
             GraphCommand::PointerClick { x, y, double_click } => {
                 let point = Vec2::new(x, y);
                 self.pointer = Some(point);
@@ -627,7 +764,7 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    commands.spawn((
+    let mut camera = commands.spawn((
         GraphCamera,
         Camera3d::default(),
         Camera {
@@ -637,18 +774,24 @@ fn setup(
         target.map_or_else(RenderTarget::default, |target| target.0.clone()),
         Projection::Perspective(view.projection()),
         view.orbit.transform(),
+        fog(&view),
+    ));
+    #[cfg(target_arch = "wasm32")]
+    camera.insert((Msaa::Off, Tonemapping::None));
+    #[cfg(not(target_arch = "wasm32"))]
+    camera.insert((
         Hdr,
         Msaa::Sample4,
         Tonemapping::AcesFitted,
         DebandDither::Enabled,
         bloom(),
-        fog(&view),
         AmbientLight {
             color: Color::srgb(1.0, 0.87, 0.74),
             brightness: 65.0,
             ..default()
         },
     ));
+    #[cfg(not(target_arch = "wasm32"))]
     for (xyz, illuminance, color) in [
         (
             Vec3::new(3.0, 7.0, 6.0),
@@ -706,7 +849,11 @@ fn setup(
         unlit: true,
         // Use the same additive blend as cluster accents: overlapping lines and
         // hulls then look the same regardless of their camera-relative sort order.
-        alpha_mode: AlphaMode::Add,
+        alpha_mode: if WEBGL {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Add
+        },
         ..default()
     });
     let edges = meshes.add(lines(vec![], vec![]));
@@ -725,9 +872,14 @@ fn setup(
     let halos = [view.theme.selected, view.theme.hovered].map(|tint| {
         let base = color(tint).to_linear();
         let material = materials.add(StandardMaterial {
-            base_color: Color::BLACK,
+            base_color: if WEBGL { color(tint) } else { Color::BLACK },
+            unlit: WEBGL,
             emissive: base * 1.35,
-            alpha_mode: AlphaMode::Add,
+            alpha_mode: if WEBGL {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Add
+            },
             ..default()
         });
         let entity = commands
@@ -801,17 +953,25 @@ fn advance(
     let (entity, mut camera, mut transform, mut distance_fog, mut projection, has_bloom) =
         camera.into_inner();
     view.process_commands();
+    if view.theme_changed {
+        camera.clear_color = ClearColorConfig::Custom(backdrop(view.theme.background));
+        *distance_fog = fog(&view);
+    }
+    if view.pause_when_inactive && !camera.is_active {
+        return;
+    }
     let dt = time.delta_secs();
     let view = view.as_mut();
     let was_hot = view.layout.active(&view.physics);
     view.layout.step(&view.physics, dt);
     view.orbit.step(dt.min(0.1));
+    #[cfg(target_arch = "wasm32")]
+    if view.reduced_motion {
+        view.orbit.snap();
+    }
     view.positions_dirty |= was_hot && dt > 0.0;
     view.step_fades(dt);
-    if view.theme_changed {
-        camera.clear_color = ClearColorConfig::Custom(backdrop(view.theme.background));
-    }
-    if has_bloom != view.display.bloom {
+    if !WEBGL && has_bloom != view.display.bloom {
         if view.display.bloom {
             commands.entity(entity).insert(bloom());
         } else {
@@ -820,7 +980,7 @@ fn advance(
     }
     let pose = view.orbit.transform();
     view.camera_dirty |= *transform != pose;
-    if *transform != pose || view.theme_changed {
+    if *transform != pose {
         *transform = pose;
         *distance_fog = fog(view);
         if let Projection::Perspective(lens) = &mut *projection {
@@ -845,6 +1005,13 @@ fn advance(
     }
 }
 
+#[derive(Default)]
+struct WitnessSpotlight {
+    paths: Vec<usize>,
+    nodes: HashSet<usize>,
+    edges: HashSet<usize>,
+}
+
 fn spotlighted(view: &GraphView) -> bool {
     view.layout.hop_distances.contains(&Some(0)) || focused_cluster(view).is_some()
 }
@@ -860,7 +1027,21 @@ fn focused_cluster(view: &GraphView) -> Option<u32> {
 
 fn node_style(view: &GraphView, i: usize, spot: bool, focused: Option<u32>) -> [f32; 2] {
     let layout = &view.layout;
-    let id = &layout.graph.nodes[i].id;
+    let node = &layout.graph.nodes[i];
+    let (_, _, _, drift) = node.state_at(&view.time);
+    let id = &node.id;
+    if let Some(witness) = &view.witness {
+        return if !witness.nodes.contains(&i) {
+            [22.0, 0.0]
+        } else if view.selected.as_ref() == Some(id) || (view.display.highlight_drift && drift) {
+            [100.0, 100.0]
+        } else {
+            [100.0, 58.0]
+        };
+    }
+    if view.display.highlight_drift && drift {
+        return [100.0, 86.0];
+    }
     let active = view.selected.as_ref() == Some(id) || view.hovered.as_ref() == Some(id);
     let local = focused.is_some() && layout.assignments[i].cluster_id == focused;
     match layout.hop_distances[i] {
@@ -880,10 +1061,25 @@ fn node_style(view: &GraphView, i: usize, spot: bool, focused: Option<u32>) -> [
 
 fn node_tint(view: &GraphView, i: usize, recent: f32) -> Color {
     let base = color(view.layout.assignments[i].resolved_color);
-    if view.layout.search[i] {
+    let base = if view.layout.search[i] {
         base.mix(&color(view.theme.search), 0.72)
     } else {
         base.mix(&color(view.theme.recent), recent * 0.75)
+    };
+    let (completeness, _, _, drift) = view.layout.graph.nodes[i].state_at(&view.time);
+    governance_tint(base, completeness, view.display.highlight_drift && drift)
+}
+
+fn governance_tint(base: Color, completeness: Option<Completeness>, drift: bool) -> Color {
+    if drift {
+        return Color::srgb(1.0, 0.35, 0.17);
+    }
+    match completeness {
+        None => base,
+        Some(Completeness::Exact) => base.with_alpha(1.0),
+        Some(Completeness::Bounded) => Color::srgb(0.98, 0.69, 0.25),
+        Some(Completeness::Unresolved) => Color::srgba(0.61, 0.49, 0.76, 0.58),
+        Some(Completeness::ProvenAbsent) => Color::srgba(0.49, 0.61, 0.72, 0.39),
     }
 }
 
@@ -938,13 +1134,35 @@ fn edge_alpha(view: &GraphView, i: usize, spot: bool, focused: Option<u32>) -> f
     let Some((a, b)) = layout.endpoints[i] else {
         return 0.0;
     };
+    let edge = &layout.graph.edges[i];
+    let drift = view.display.highlight_drift && edge.drift;
+    let dim = if view.display.highlight_drift && !drift {
+        0.66
+    } else {
+        1.0
+    };
+    if let Some(witness) = &view.witness {
+        return view.display.link_opacity
+            * dim
+            * if witness.edges.contains(&i) {
+                1.0
+            } else if drift {
+                0.18
+            } else {
+                0.05
+            };
+    }
+    if drift || edge.completeness == Some(Completeness::Exact) && !spot {
+        return view.display.link_opacity * dim;
+    }
     let hops = [layout.hop_distances[a], layout.hop_distances[b]];
-    let incident = hops == [Some(0), Some(1)] || hops == [Some(1), Some(0)];
+    let incident = matches!(hops, [Some(0), Some(0 | 1)] | [Some(1), Some(0)]);
     let local = focused.is_some()
         && [a, b]
             .into_iter()
             .all(|i| layout.assignments[i].cluster_id == focused);
     view.display.link_opacity
+        * dim
         * if incident {
             0.88
         } else if local {
@@ -983,10 +1201,24 @@ fn edges_for(view: &GraphView) -> Mesh {
                     };
                     base.mix(&color(rgba).to_linear(), mix)
                 });
+            let mixed = governance_tint(
+                mixed.into(),
+                edge.completeness,
+                view.display.highlight_drift && edge.drift,
+            )
+            .to_linear();
             Vec4::from_array(mixed.to_f32_array()).with_w(alpha * mixed.alpha)
         };
-        let (control, segments) = curve(from, to, view.display.curved_edges, edge.from > edge.to);
         let (ta, tb) = (tint(a), tint(b));
+        if a == b || from.distance_squared(to) < 1e-8 {
+            let radius = layout.radius(a).max(layout.radius(b)) * 1.75;
+            let axis = Vec3::new(0.0, 1.0, 1.0).normalize();
+            batch.ring(16, ta.lerp(tb, 0.5), |s, c| {
+                from + (Vec3::X * c + axis * s) * radius
+            });
+            continue;
+        }
+        let (control, segments) = curve(from, to, view.display.curved_edges, edge.from > edge.to);
         let point = |t: f32| from.lerp(control, t).lerp(control.lerp(to, t), t);
         let mut prev = (from, ta);
         for j in 1..=segments {
@@ -1016,7 +1248,12 @@ fn edges_for(view: &GraphView) -> Mesh {
             if dir != Vec3::ZERO {
                 let side = dir.any_orthonormal_vector() * size * 0.43;
                 let tail = tip - dir * size;
-                let tint = ta.lerp(tb, t).with_w((alpha * 1.45).min(1.0));
+                let mut tint = ta.lerp(tb, t);
+                if edge.completeness.is_some() || (view.display.highlight_drift && edge.drift) {
+                    tint.w = (tint.w * 1.45).min(1.0);
+                } else {
+                    tint.w = (alpha * 1.45).min(1.0);
+                }
                 // Two crossed chevrons remain readable at any camera angle.
                 for side in [side, dir.cross(side)] {
                     batch.segment(tip, tail + side, tint, tint);
@@ -1041,8 +1278,9 @@ fn sync_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut nodes: Query<NodeComponents>,
+    camera: Single<&Camera, With<GraphCamera>>,
 ) {
-    if !view.dirty() {
+    if (view.pause_when_inactive && !camera.is_active) || !view.dirty() {
         return;
     }
     let view = view.as_mut();
@@ -1106,10 +1344,13 @@ fn sync_scene(
                 && let Some(mut material) = materials.get_mut(material)
             {
                 material.emissive = color(tint).to_linear() * 1.35;
+                if WEBGL {
+                    material.base_color = color(tint);
+                }
             }
-            let node = id
-                .and_then(|id| layout.index(id))
-                .filter(|&i| layout.visible[i]);
+            let node = id.and_then(|id| layout.index(id)).filter(|&i| {
+                layout.visible[i] && view.witness.as_ref().is_none_or(|w| w.nodes.contains(&i))
+            });
             let mut entity = commands.entity(*entity);
             if let Some(i) = node {
                 let mut transform = Transform::from_translation(layout.positions[i])
@@ -1209,7 +1450,11 @@ fn sync_scene(
                     let material = materials.add(StandardMaterial {
                         base_color: tint(alpha),
                         unlit: true,
-                        alpha_mode: AlphaMode::Add,
+                        alpha_mode: if WEBGL {
+                            AlphaMode::Blend
+                        } else {
+                            AlphaMode::Add
+                        },
                         cull_mode,
                         ..default()
                     });
@@ -1280,6 +1525,7 @@ fn node_material(
     tint.alpha = base.alpha;
     let material = materials.add(StandardMaterial {
         base_color: tint.into(),
+        unlit: WEBGL,
         emissive: base * (1.25 * f32::from(glow) / 9.0),
         perceptual_roughness: 0.33,
         metallic: 0.16,
@@ -1370,11 +1616,14 @@ fn color([r, g, b, a]: [f32; 4]) -> Color {
     Color::srgba(clamp(r), clamp(g), clamp(b), clamp(a))
 }
 
-fn project(
+pub(crate) fn project(
     mut view: ResMut<GraphView>,
     camera: Single<(&Camera, &GlobalTransform), With<GraphCamera>>,
 ) {
     let (camera, transform) = *camera;
+    if view.pause_when_inactive && !camera.is_active {
+        return;
+    }
     let Some(size) = camera.logical_viewport_size() else {
         view.labels.clear();
         view.clusters.clear();
@@ -1434,14 +1683,20 @@ fn project(
         let depth = (p - transform.translation()).dot(*transform.forward());
         let radius_px =
             layout.radius(i) * size.y / (2.0 * depth * (view.orbit.fov_y_radians * 0.5).tan());
-        let hovered = view.hovered.as_ref() == Some(&node.id);
         let selected = view.selected.as_ref() == Some(&node.id);
-        let hop_distance = layout.hop_distances[i];
+        let witness_member = view.witness.as_ref().is_some_and(|w| w.nodes.contains(&i));
+        let hovered =
+            view.hovered.as_ref() == Some(&node.id) && (view.witness.is_none() || witness_member);
+        let hop_distance = if view.witness.is_none() {
+            layout.hop_distances[i]
+        } else {
+            None
+        };
         let mut tint = node_tint(&view, i, layout.recent[i])
             .to_srgba()
             .to_f32_array();
         tint[3] *= view.node_fades[i][0] * 0.01;
-        if !(hovered || selected || hop_distance == Some(1) || layout.search[i]) {
+        if !(hovered || selected || witness_member || hop_distance == Some(1) || layout.search[i]) {
             let threshold = view.display.text_fade_threshold;
             let fade =
                 ((radius_px - threshold * 0.55) / (threshold * 0.9).max(0.001)).clamp(0.0, 1.0);
@@ -1460,7 +1715,10 @@ fn project(
             radius_px,
             hovered,
             selected,
-            neighbor: layout.neighbor[i],
+            neighbor: view
+                .witness
+                .as_ref()
+                .map_or(layout.neighbor[i], |_| witness_member && !selected),
             search_match: layout.search[i],
             recently_active: layout.recent[i] > 0.0,
             cluster_id: layout.assignments[i].cluster_id,
@@ -1504,6 +1762,283 @@ fn project(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn epoch_changes_update_hud_and_node_material() {
+        let mut graph = GraphData::sample_temporal_demo();
+        let node = &mut graph.nodes[0];
+        let id = node.id.clone();
+        node.created_ts = None;
+        node.updated_ts = None;
+        node.configured_summary = Some("3-of-5 / 48h".into());
+        node.effective_summary = Some("2-of-5 / 0s".into());
+        node.drift = true;
+        node.states = [
+            (100, 200, "3-of-5 / 48h", false),
+            (200, 500, "2-of-5 / 0s", true),
+        ]
+        .map(|(from, to, effective, drift)| NodeState {
+            valid_from: Some(from),
+            valid_to: Some(to),
+            completeness: Some(Completeness::Exact),
+            configured_summary: node.configured_summary.clone(),
+            effective_summary: Some(effective.into()),
+            drift,
+        })
+        .into();
+        assert_eq!(node.state_at(&TimeFilter::default()).2, Some("2-of-5 / 0s"));
+
+        let mut world = World::new();
+        world.init_resource::<GraphView>();
+        world.init_resource::<Time<Real>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.run_system_once(setup).unwrap();
+        {
+            let mut view = world.resource_mut::<GraphView>();
+            view.command(GraphCommand::SetGraph(graph));
+            view.command(GraphCommand::SetDisplayConfig(DisplayConfig {
+                highlight_drift: true,
+                ..default()
+            }));
+            view.command(GraphCommand::SelectNode(Some(id)));
+        }
+        let mut previous = None;
+        for (time, effective, drift) in [
+            (100, Some("3-of-5 / 48h"), false),
+            (200, Some("2-of-5 / 0s"), true),
+            (500, None, false),
+        ] {
+            world
+                .resource_mut::<GraphView>()
+                .command(GraphCommand::SetTimeFilter(TimeFilter {
+                    playhead_ts: Some(time),
+                    ..default()
+                }));
+            world.run_system_once(advance).unwrap();
+            world.run_system_once(sync_scene).unwrap();
+            let view = world.resource::<GraphView>();
+            let hud = view.web_hud(view.viewport);
+            assert_eq!(hud["selected"]["configured_summary"], "3-of-5 / 48h");
+            assert_eq!(
+                hud["selected"]["effective_summary"],
+                serde_json::json!(effective)
+            );
+            assert_eq!(hud["selected"]["drift"], drift);
+            assert!(hud.get("stats").is_none());
+            let tint = node_tint(view, 0, 0.0).to_srgba();
+            assert_eq!(tint.red > 0.9 && tint.green < 0.4, drift);
+            let entity = world.resource::<SceneAssets>().nodes[0];
+            let material = world
+                .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                .unwrap()
+                .id();
+            assert_ne!(previous.replace(material), Some(material));
+        }
+    }
+
+    #[test]
+    fn inactive_camera_applies_theme_before_scene_sync() {
+        let mut world = World::new();
+        world.init_resource::<GraphView>();
+        world.init_resource::<Time<Real>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.run_system_once(setup).unwrap();
+        let entity = world
+            .query_filtered::<Entity, With<GraphCamera>>()
+            .single(&world)
+            .unwrap();
+        world.get_mut::<Camera>(entity).unwrap().is_active = false;
+        let old_fog = world.get::<DistanceFog>(entity).unwrap().color;
+        let theme = GraphTheme::light();
+        let clear = backdrop(theme.background);
+        world
+            .resource_mut::<GraphView>()
+            .push(GraphCommand::SetTheme(theme));
+        world.run_system_once(advance).unwrap();
+        world.run_system_once(sync_scene).unwrap();
+        assert!(matches!(
+            world.get::<Camera>(entity).unwrap().clear_color,
+            ClearColorConfig::Custom(color) if color == clear
+        ));
+        let fog_color = world.get::<DistanceFog>(entity).unwrap().color;
+        assert_ne!(fog_color, old_fog);
+        assert_eq!(fog_color, fog(world.resource::<GraphView>()).color);
+    }
+
+    #[test]
+    fn hidden_first_mount_defers_scene_until_fades_are_ready() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_plugins(GraphViewPlugin);
+        app.add_systems(
+            Startup,
+            (|mut camera: Single<&mut Camera, With<GraphCamera>>| {
+                camera.is_active = false;
+            })
+            .after(setup),
+        );
+        let mut larger = GraphData::sample_temporal_demo();
+        larger.nodes[1].valid_from = Some(1_750_000_000);
+        let mut first = larger.clone();
+        first.nodes.truncate(1);
+        first.edges.clear();
+        let theme = GraphTheme::light();
+        let clear = backdrop(theme.background);
+        {
+            let mut view = app.world_mut().resource_mut::<GraphView>();
+            view.pause_when_inactive = true;
+            view.push(GraphCommand::SetGraph(first));
+            view.push(GraphCommand::SetTheme(theme));
+        }
+        app.update();
+        let world = app.world_mut();
+        let camera = world
+            .query_filtered::<Entity, With<GraphCamera>>()
+            .single(world)
+            .unwrap();
+        assert!(matches!(
+            world.get::<Camera>(camera).unwrap().clear_color,
+            ClearColorConfig::Custom(color) if color == clear
+        ));
+        {
+            let mut view = world.resource_mut::<GraphView>();
+            assert_eq!(view.layout.graph.nodes.len(), 1);
+            assert!(view.node_fades.is_empty());
+            assert!(view.theme_changed && view.graph_changed && view.projections_dirty);
+            view.push(GraphCommand::SetTimeFilter(TimeFilter {
+                playhead_ts: Some(1_740_000_000),
+                ..default()
+            }));
+            view.push(GraphCommand::SetGraph(larger));
+        }
+        app.update();
+        let world = app.world_mut();
+        assert!(world.resource::<SceneAssets>().nodes.is_empty());
+        assert!(world.resource::<GraphView>().edge_fades.is_empty());
+        world.get_mut::<Camera>(camera).unwrap().is_active = true;
+        app.update();
+        let world = app.world();
+        let view = world.resource::<GraphView>();
+        let scene = world.resource::<SceneAssets>();
+        assert!(scene.nodes.len() > 1);
+        assert_eq!(scene.nodes.len(), view.node_fades.len());
+        assert_eq!(view.cluster_fades.len(), view.layout.clusters.len());
+        assert_eq!(view.time.playhead_ts, Some(1_740_000_000));
+        assert_eq!(
+            world.get::<Visibility>(scene.nodes[0]),
+            Some(&Visibility::Visible)
+        );
+        assert_eq!(
+            world.get::<Visibility>(scene.nodes[1]),
+            Some(&Visibility::Hidden)
+        );
+        assert!(view.node_fades[0][0] > 0.0);
+        assert!(view.edge_fades.iter().any(|fade| *fade > 0.0));
+        let mesh = world.resource::<Assets<Mesh>>().get(&scene.edges).unwrap();
+        assert!(mesh.count_vertices() > 0);
+        assert!(!view.theme_changed && !view.graph_changed);
+    }
+
+    #[test]
+    fn witness_spotlight_uses_only_active_ids_and_prefers_sources() {
+        let mut graph = GraphData::sample_temporal_demo();
+        graph.nodes.truncate(5);
+        for node in &mut graph.nodes {
+            node.created_ts = None;
+            node.updated_ts = None;
+        }
+        let edge = |from: &str, to: &str, id: &str| GraphEdge {
+            from: from.into(),
+            to: to.into(),
+            id: Some(id.into()),
+            timestamp: None,
+            ..graph.edges[0].clone()
+        };
+        graph.edges = vec![
+            edge("n0", "n1", "a"),
+            edge("n1", "n2", "b"),
+            edge("n0", "n3", "unproven"),
+            edge("n0", "n2", "shortcut"),
+        ];
+        graph.witness_paths = serde_json::from_str(r#"[
+            {"id":"out","label":"out","source_node":"n0","target_nodes":["n2"],"edge_ids":["a","b"],"valid_from":10,"valid_to":20},
+            {"id":"in","label":"in","source_node":"n4","target_nodes":["n0"],"valid_from":10,"valid_to":20}
+        ]"#).unwrap();
+        let mut view = GraphView::default();
+        view.command(GraphCommand::SetGraph(graph));
+        view.command(GraphCommand::SetTimeFilter(TimeFilter {
+            playhead_ts: Some(10),
+            ..default()
+        }));
+        view.command(GraphCommand::SelectNode(Some("n0".into())));
+        let witness = view.witness.as_ref().unwrap();
+        assert_eq!(witness.nodes, HashSet::from([0, 1, 2]));
+        assert_eq!(witness.edges, HashSet::from([0, 1]));
+        assert!(edge_alpha(&view, 1, true, None) > edge_alpha(&view, 3, true, None));
+        assert!(node_style(&view, 2, true, None)[0] > node_style(&view, 3, true, None)[0]);
+        view.command(GraphCommand::SelectNode(Some("n2".into())));
+        assert_eq!(view.witness.as_ref().unwrap().paths, vec![0]);
+        view.command(GraphCommand::SelectNode(Some("n1".into())));
+        let witness = view.witness.as_ref().unwrap();
+        assert_eq!(witness.nodes, HashSet::from([0, 1, 2]));
+        assert_eq!(witness.edges, HashSet::from([0, 1]));
+        assert!(edge_alpha(&view, 1, true, None) > edge_alpha(&view, 3, true, None));
+        assert!(node_style(&view, 2, true, None)[0] > node_style(&view, 3, true, None)[0]);
+        let hud = view.web_hud(view.viewport);
+        assert_eq!(hud["selected"]["id"], "n1");
+        let paths = hud["selected"]["witness_paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0]["id"], "out");
+        view.command(GraphCommand::SelectNode(Some("n0".into())));
+        view.command(GraphCommand::SetTimeFilter(TimeFilter {
+            playhead_ts: Some(20),
+            ..default()
+        }));
+        assert!(view.witness.is_none());
+        assert_eq!(view.layout.hop_distances[3], Some(1));
+        assert!(edge_alpha(&view, 2, true, None) > edge_alpha(&view, 1, true, None));
+        view.command(GraphCommand::SelectNode(Some("n1".into())));
+        assert!(view.witness.is_none());
+    }
+
+    #[test]
+    fn completeness_and_drift_change_node_and_edge_styles() {
+        let mut graph = GraphData::sample_temporal_demo();
+        graph.nodes[0].completeness = Some(Completeness::Unresolved);
+        graph.nodes[0].drift = true;
+        graph.edges[0].completeness = Some(Completeness::Bounded);
+        graph.edges[0].drift = true;
+        let mut view = GraphView::default();
+        view.command(GraphCommand::SetGraph(graph));
+        let base = Color::srgba(0.2, 0.3, 0.4, 0.5);
+        assert_eq!(
+            governance_tint(base, Some(Completeness::Exact), false).alpha(),
+            1.0
+        );
+        assert!(
+            governance_tint(base, Some(Completeness::ProvenAbsent), false).alpha()
+                < node_tint(&view, 0, 0.0).alpha()
+        );
+        assert!(
+            governance_tint(base, Some(Completeness::Bounded), false)
+                .to_srgba()
+                .green
+                > 0.6
+        );
+        let ordinary = edge_alpha(&view, 1, false, None);
+        view.command(GraphCommand::SetDisplayConfig(DisplayConfig {
+            highlight_drift: true,
+            ..default()
+        }));
+        let drift = node_tint(&view, 0, 0.0).to_srgba();
+        assert!(drift.red > 0.9 && drift.green < 0.4 && drift.alpha == 1.0);
+        assert_eq!(edge_alpha(&view, 0, false, None), 1.0);
+        assert!(edge_alpha(&view, 1, false, None) < ordinary);
+    }
 
     #[test]
     fn reciprocal_curves_bow_to_opposite_sides() {
@@ -1585,6 +2120,54 @@ mod tests {
         assert!(matches!(tonemapping, Tonemapping::AcesFitted));
         assert!(matches!(dither, DebandDither::Enabled));
         assert!((bloom.intensity - 0.13).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn self_loop_edge_forms_a_ring_with_governance_tint() {
+        let mut graph = GraphData::sample_temporal_demo();
+        graph.edges.truncate(1);
+        let edge = &mut graph.edges[0];
+        edge.to.clone_from(&edge.from);
+        edge.completeness = Some(Completeness::Exact);
+        edge.drift = true;
+        let mut view = GraphView::default();
+        view.command(GraphCommand::SetGraph(graph));
+        view.display.highlight_drift = true;
+        view.step_fades(1.0 / 60.0);
+        let mesh = edges_for(&view);
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("ring positions were not batched");
+        };
+        let node = view.layout.endpoints[0].unwrap().0;
+        let center = view.layout.positions[node];
+        let radius = view.layout.radius(node) * 1.75;
+        assert_eq!(positions.len(), 32);
+        for segment in positions.as_chunks::<2>().0 {
+            assert_ne!(segment[0], segment[1]);
+            for &point in segment {
+                assert!((Vec3::from_array(point).distance(center) - radius).abs() < 1e-4);
+            }
+        }
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("ring colors were not batched");
+        };
+        assert!(colors.iter().all(|tint| *tint == colors[0]));
+        assert!(colors[0][3] > 0.0);
+        view.display.highlight_drift = false;
+        assert_ne!(
+            mesh.attribute(Mesh::ATTRIBUTE_COLOR),
+            edges_for(&view).attribute(Mesh::ATTRIBUTE_COLOR)
+        );
+        view.command(GraphCommand::SelectNode(Some(
+            view.layout.graph.nodes[node].id.clone(),
+        )));
+        assert_eq!(
+            edge_alpha(&view, 0, true, None),
+            view.display.link_opacity * 0.88
+        );
     }
 
     #[test]

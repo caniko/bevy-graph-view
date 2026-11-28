@@ -26,6 +26,16 @@
         cargoExtraArgs = "--locked --features windowed";
       };
       cargoArtifacts = craneLib.buildDepsOnly args;
+      webPkgs = import nixpkgs {
+        inherit system;
+        overlays = [harbor-rs.inputs.rust-overlay.overlays.default];
+      };
+      wasm = harbor-rs.lib.mkWasmToolchain {pkgs = webPkgs;};
+      bindgen = harbor-rs.lib.resolveWasmBindgenCli {
+        pkgs = webPkgs;
+        inherit (webPkgs) lib;
+        cargoLock = ./Cargo.lock;
+      };
     in {
       packages.default = craneLib.buildPackage (args
         // {
@@ -36,6 +46,29 @@
             wrapProgram "$out/bin/bevy-graph-view" --prefix LD_LIBRARY_PATH : "${runtimePath}"
           '';
         });
+      packages.web-widget = wasm.craneLib.buildPackage {
+        pname = "bevy-graph-view-web-widget";
+        src = webPkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            wasm.craneLib.filterCargoSources path type || path == "${toString ./.}/web/index.js";
+        };
+        strictDeps = true;
+        nativeBuildInputs = [bindgen.package webPkgs.binaryen];
+        CARGO_PROFILE = "wasm-release";
+        cargoExtraArgs = "--locked --target wasm32-unknown-unknown --lib --no-default-features --features web";
+        # LTO runs when linking the real widget; there is no second dummy link to cache.
+        cargoArtifacts = null;
+        doCheck = false;
+        installPhaseCommand = ''
+          wasm-bindgen --target web --out-dir "$out" --out-name bevy_graph_view \
+            "''${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm-release/bevy_graph_view.wasm"
+          ${webPkgs.binaryen}/bin/wasm-opt -Oz --enable-bulk-memory \
+            --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            "$out/bevy_graph_view_bg.wasm" -o "$out/bevy_graph_view_bg.wasm"
+          cp web/index.js "$out/index.js"
+        '';
+      };
       checks = {
         unit-tests = craneLib.cargoTest (args
           // {

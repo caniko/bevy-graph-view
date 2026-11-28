@@ -56,6 +56,73 @@ pub enum DataProvenance {
     Custom(String),
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Completeness {
+    Exact,
+    Bounded,
+    Unresolved,
+    ProvenAbsent,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WitnessPath {
+    pub id: String,
+    pub source_node: String,
+    #[serde(default)]
+    pub target_nodes: Vec<String>,
+    #[serde(default)]
+    pub edge_ids: Vec<String>,
+    pub label: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub completeness: Option<Completeness>,
+    #[serde(default)]
+    pub valid_from: Option<u64>,
+    #[serde(default)]
+    pub valid_to: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EpochMarker {
+    pub id: String,
+    pub label: String,
+    pub time: i64,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub focus_node: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphMetadata {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub disclaimer: Option<String>,
+    #[serde(default)]
+    pub epochs: Vec<EpochMarker>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NodeState {
+    #[serde(default)]
+    pub valid_from: Option<u64>,
+    #[serde(default)]
+    pub valid_to: Option<u64>,
+    #[serde(default)]
+    pub completeness: Option<Completeness>,
+    #[serde(default)]
+    pub configured_summary: Option<String>,
+    #[serde(default)]
+    pub effective_summary: Option<String>,
+    #[serde(default)]
+    pub drift: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct GraphNode {
     /// Stable, unique identity independent of the label.
@@ -78,11 +145,64 @@ pub struct GraphNode {
     pub color_override: Option<[f32; 4]>,
     #[serde(default)]
     pub metadata: Vec<(String, String)>,
+    #[serde(default)]
+    pub valid_from: Option<u64>,
+    #[serde(default)]
+    pub valid_to: Option<u64>,
+    #[serde(default)]
+    pub completeness: Option<Completeness>,
+    #[serde(default)]
+    pub control_layer: Option<String>,
+    #[serde(default)]
+    pub configured_summary: Option<String>,
+    #[serde(default)]
+    pub effective_summary: Option<String>,
+    #[serde(default)]
+    pub drift: bool,
+    #[serde(default)]
+    pub states: Vec<NodeState>,
 }
 
 impl GraphNode {
+    /// Resolve the most recent matching state, or the legacy fields for an undated node.
+    pub fn state_at(
+        &self,
+        time: &TimeFilter,
+    ) -> (Option<Completeness>, Option<&str>, Option<&str>, bool) {
+        if self.states.is_empty() {
+            return (
+                self.completeness,
+                self.configured_summary.as_deref(),
+                self.effective_summary.as_deref(),
+                self.drift,
+            );
+        }
+        self.states
+            .iter()
+            .filter(|state| time.interval_active(state.valid_from, state.valid_to))
+            .max_by_key(|state| state.valid_from)
+            .map_or(
+                (None, self.configured_summary.as_deref(), None, false),
+                |state| {
+                    (
+                        state.completeness,
+                        state.configured_summary.as_deref(),
+                        state.effective_summary.as_deref(),
+                        state.drift,
+                    )
+                },
+            )
+    }
+
     pub fn effective_timestamp(&self) -> Option<i64> {
         self.created_ts.or(self.updated_ts)
+    }
+
+    pub(crate) fn timeline_timestamp(&self) -> Option<i64> {
+        self.valid_from
+            .map(|t| i64::try_from(t).unwrap_or(i64::MAX))
+            .or_else(|| self.effective_timestamp())
+            .or_else(|| self.valid_to.map(|t| i64::try_from(t).unwrap_or(i64::MAX)))
     }
 }
 
@@ -97,6 +217,16 @@ pub struct GraphEdge {
     pub weight: f32,
     #[serde(default)]
     pub directed: bool,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub valid_from: Option<u64>,
+    #[serde(default)]
+    pub valid_to: Option<u64>,
+    #[serde(default)]
+    pub completeness: Option<Completeness>,
+    #[serde(default)]
+    pub drift: bool,
 }
 
 fn unit_weight() -> f32 {
@@ -107,17 +237,77 @@ fn unit_weight() -> f32 {
 pub struct GraphData {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    #[serde(default)]
+    pub witness_paths: Vec<WitnessPath>,
+    #[serde(default)]
+    pub provenance: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<GraphMetadata>,
 }
 
 impl GraphData {
-    /// Earliest and latest node creation, activity or edge timestamps.
+    pub(crate) fn validate_ids(&self) -> Result<(), &'static str> {
+        let mut ids = HashSet::new();
+        if self
+            .nodes
+            .iter()
+            .any(|node| node.id.is_empty() || !ids.insert(&node.id))
+        {
+            return Err("graph node IDs must be nonempty and unique");
+        }
+        ids.clear();
+        if self
+            .edges
+            .iter()
+            .filter_map(|edge| edge.id.as_ref())
+            .any(|id| id.is_empty() || !ids.insert(id))
+        {
+            return Err("graph edge IDs must be nonempty and unique when present");
+        }
+        ids.clear();
+        if self
+            .metadata
+            .iter()
+            .flat_map(|meta| &meta.epochs)
+            .any(|epoch| epoch.id.is_empty() || !ids.insert(&epoch.id))
+        {
+            return Err("graph epoch IDs must be nonempty and unique");
+        }
+        Ok(())
+    }
+
+    /// Earliest and latest timestamps, validity bounds, or epoch markers.
     pub fn time_bounds(&self) -> Option<(i64, i64)> {
         let mut times = self
             .nodes
             .iter()
             .flat_map(|n| [n.created_ts, n.updated_ts])
             .chain(self.edges.iter().map(|e| e.timestamp))
-            .flatten();
+            .flatten()
+            .chain(
+                self.nodes
+                    .iter()
+                    .flat_map(|n| [n.valid_from, n.valid_to])
+                    .chain(
+                        self.nodes
+                            .iter()
+                            .flat_map(|n| &n.states)
+                            .flat_map(|s| [s.valid_from, s.valid_to]),
+                    )
+                    .chain(self.edges.iter().flat_map(|e| [e.valid_from, e.valid_to]))
+                    .chain(
+                        self.witness_paths
+                            .iter()
+                            .flat_map(|p| [p.valid_from, p.valid_to]),
+                    )
+                    .flatten()
+                    .map(|t| i64::try_from(t).unwrap_or(i64::MAX)),
+            )
+            .chain(
+                self.metadata
+                    .iter()
+                    .flat_map(|m| m.epochs.iter().map(|e| e.time)),
+            );
         let first = times.next()?;
         Some(times.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t))))
     }
@@ -242,6 +432,14 @@ impl GraphData {
                         size_hint: None,
                         color_override: None,
                         metadata: vec![],
+                        valid_from: None,
+                        valid_to: None,
+                        completeness: None,
+                        control_layer: None,
+                        configured_summary: None,
+                        effective_summary: None,
+                        drift: false,
+                        states: vec![],
                     }
                 })
             })
@@ -257,6 +455,11 @@ impl GraphData {
                 provenance: nodes[i].provenance.clone(),
                 timestamp: nodes[i].created_ts,
                 weight,
+                id: None,
+                valid_from: None,
+                valid_to: None,
+                completeness: None,
+                drift: false,
             })
         };
         for base in [0, 10, 20, 30] {
@@ -288,7 +491,11 @@ impl GraphData {
         }
         link(12, 24, E::Semantic, 0.65);
         link(4, 31, E::Semantic, 0.65);
-        Self { nodes, edges }
+        Self {
+            nodes,
+            edges,
+            ..Self::default()
+        }
     }
 }
 
@@ -569,6 +776,8 @@ pub struct DisplayConfig {
     pub link_opacity: f32,
     /// Apparent node radius in logical pixels at the midpoint of ordinary label fade.
     pub text_fade_threshold: f32,
+    #[serde(default)]
+    pub highlight_drift: bool,
 }
 
 impl Default for DisplayConfig {
@@ -581,6 +790,7 @@ impl Default for DisplayConfig {
             node_size_scale: 1.0,
             link_opacity: 1.0,
             text_fade_threshold: 6.5,
+            highlight_drift: false,
         }
     }
 }
@@ -588,6 +798,9 @@ impl Default for DisplayConfig {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TimeFilter {
     pub playhead_ts: Option<i64>,
+    /// Upper bound supplies the active time for intervals when no playhead is set.
+    #[serde(default)]
+    pub range: Option<(i64, i64)>,
     pub window_secs: Option<i64>,
     pub highlight_recent_secs: i64,
 }
@@ -596,12 +809,34 @@ impl Default for TimeFilter {
     fn default() -> Self {
         Self {
             playhead_ts: None,
+            range: None,
             window_secs: None,
             highlight_recent_secs: 86_400,
         }
     }
 }
 
+impl TimeFilter {
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+    pub(crate) fn for_epoch(epochs: &[EpochMarker], id: &str) -> Option<Self> {
+        let epoch = epochs.iter().find(|epoch| epoch.id == id)?;
+        Some(Self {
+            playhead_ts: Some(epoch.time),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn active_time(&self) -> Option<i64> {
+        self.playhead_ts.or(self.range.map(|(_, end)| end))
+    }
+
+    pub(crate) fn interval_active(&self, from: Option<u64>, to: Option<u64>) -> bool {
+        self.active_time().is_none_or(|time| {
+            let t = i128::from(time);
+            from.is_none_or(|f| t >= i128::from(f)) && to.is_none_or(|end| t < i128::from(end))
+        })
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CameraPreset {
     #[default]
@@ -611,7 +846,8 @@ pub enum CameraPreset {
     Front,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct GraphTheme {
     pub background: [f32; 4],
     pub node_colors: HashMap<NodeKind, [f32; 4]>,
@@ -621,6 +857,15 @@ pub struct GraphTheme {
     pub recent: [f32; 4],
     pub search: [f32; 4],
     pub cluster_palette: [[f32; 4]; 10],
+}
+
+impl GraphTheme {
+    pub fn light() -> Self {
+        Self {
+            background: [0.91, 0.94, 0.97, 1.0],
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for GraphTheme {
@@ -707,6 +952,7 @@ pub enum GraphCommand {
         x: f32,
         y: f32,
     },
+    PointerLeave,
     /// Click coordinates in logical pixels, relative to the top-left of the viewport.
     PointerClick {
         x: f32,
@@ -754,7 +1000,7 @@ pub struct ClusterSummary {
     pub focused: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct RenderStats {
     pub total_nodes: usize,
     pub visible_nodes: usize,
@@ -792,6 +1038,192 @@ pub enum GraphEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_graph_json_has_neutral_governance_defaults() {
+        let graph: GraphData = serde_json::from_str(r#"{
+            "nodes":[{"id":"note","label":"Note","kind":"Note","provenance":"LiveTopology","created_ts":7}],
+            "edges":[{"from":"note","to":"note","kind":"Wikilink","provenance":"LiveTopology","timestamp":9}]
+        }"#).unwrap();
+        assert_eq!(graph.time_bounds(), Some((7, 9)));
+        assert!(
+            graph.witness_paths.is_empty()
+                && graph.provenance.is_none()
+                && graph.metadata.is_none()
+        );
+        assert!(!graph.nodes[0].drift && graph.nodes[0].completeness.is_none());
+        assert!(graph.nodes[0].states.is_empty());
+        assert!(!graph.edges[0].drift && graph.edges[0].id.is_none());
+    }
+
+    #[test]
+    fn intervals_compare_negative_playheads_and_unsigned_bounds() {
+        let mut time = TimeFilter {
+            playhead_ts: Some(-1),
+            ..Default::default()
+        };
+        assert!(time.interval_active(None, Some(20)));
+        assert!(!time.interval_active(Some(0), None));
+        time.playhead_ts = Some(20);
+        assert!(!time.interval_active(None, Some(20)));
+        assert!(time.interval_active(Some(20), Some(u64::MAX)));
+    }
+
+    #[test]
+    fn node_state_gap_keeps_only_the_configured_summary() {
+        let node: GraphNode = serde_json::from_str(
+            r#"{"id":"control","label":"Control","kind":"Note","provenance":"LiveTopology",
+                "completeness":"exact","configured_summary":"configured","effective_summary":"effective",
+                "drift":true,"states":[{"valid_from":10,"valid_to":20},{"valid_from":30}]}"#,
+        )
+        .unwrap();
+        for time in [
+            TimeFilter {
+                playhead_ts: Some(25),
+                ..Default::default()
+            },
+            TimeFilter {
+                range: Some((21, 25)),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                node.state_at(&time),
+                (None, Some("configured"), None, false)
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_node_states_pick_the_latest_start_regardless_of_order() {
+        let node: GraphNode = serde_json::from_str(
+            r#"{"id":"control","label":"Control","kind":"Note","provenance":"LiveTopology",
+                "states":[{"valid_from":20,"effective_summary":"latest"},
+                          {"valid_from":10,"effective_summary":"earlier"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(node.state_at(&TimeFilter::default()).2, Some("latest"));
+        let time = TimeFilter {
+            playhead_ts: Some(25),
+            ..Default::default()
+        };
+        assert_eq!(node.state_at(&time).2, Some("latest"));
+    }
+
+    #[test]
+    fn graph_rejects_empty_and_duplicate_node_ids() {
+        let mut graph = GraphData::sample_temporal_demo();
+        assert_eq!(graph.validate_ids(), Ok(()));
+        let error = Err("graph node IDs must be nonempty and unique");
+        graph.nodes[0].id = graph.nodes[1].id.clone();
+        assert_eq!(graph.validate_ids(), error);
+        graph.nodes[0].id.clear();
+        assert_eq!(graph.validate_ids(), error);
+    }
+
+    #[test]
+    fn graph_rejects_empty_and_duplicate_edge_ids_but_allows_legacy_edges() {
+        let mut graph = GraphData::sample_temporal_demo();
+        for edge in &mut graph.edges {
+            edge.id = None;
+        }
+        assert_eq!(graph.validate_ids(), Ok(()));
+        let error = Err("graph edge IDs must be nonempty and unique when present");
+        graph.edges[0].id = Some(String::new());
+        assert_eq!(graph.validate_ids(), error);
+        graph.edges[0].id = Some("edge".into());
+        graph.edges[1].id = graph.edges[0].id.clone();
+        assert_eq!(graph.validate_ids(), error);
+    }
+
+    #[test]
+    fn graph_rejects_empty_and_duplicate_epoch_ids() {
+        let mut graph = GraphData::sample_temporal_demo();
+        graph.metadata = Some(GraphMetadata {
+            epochs: vec![
+                EpochMarker {
+                    id: "e1".into(),
+                    label: "Launch".into(),
+                    time: 100,
+                    summary: String::new(),
+                    focus_node: None,
+                },
+                EpochMarker {
+                    id: "e2".into(),
+                    label: "Override".into(),
+                    time: 200,
+                    summary: String::new(),
+                    focus_node: None,
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(graph.validate_ids(), Ok(()));
+        let error = Err("graph epoch IDs must be nonempty and unique");
+        graph.metadata.as_mut().unwrap().epochs[1].id = "e1".into();
+        assert_eq!(graph.validate_ids(), error);
+        graph.metadata.as_mut().unwrap().epochs[1].id.clear();
+        assert_eq!(graph.validate_ids(), error);
+    }
+
+    #[test]
+    fn epoch_lookup_preserves_the_exact_exclusive_node_boundary() {
+        let graph: GraphData = serde_json::from_str(
+            r#"{"nodes":[{"id":"control","label":"Control","kind":"Note","provenance":"LiveTopology",
+                "valid_to":9007199254740993}],"edges":[],"metadata":{"epochs":[
+                {"id":"before","label":"Before","time":9007199254740992},
+                {"id":"end","label":"End","time":9007199254740993}]}}"#,
+        )
+        .unwrap();
+        let epochs = &graph.metadata.as_ref().unwrap().epochs;
+        let node = &graph.nodes[0];
+        let before = TimeFilter::for_epoch(epochs, "before").unwrap();
+        let end = TimeFilter::for_epoch(epochs, "end").unwrap();
+        assert!(before.interval_active(node.valid_from, node.valid_to));
+        assert_eq!(end.playhead_ts, Some(9007199254740993_i64));
+        assert!(!end.interval_active(node.valid_from, node.valid_to));
+    }
+
+    #[test]
+    fn node_state_intervals_supply_time_bounds_without_other_dates() {
+        let graph: GraphData = serde_json::from_str(
+            r#"{"nodes":[{"id":"control","label":"Control","kind":"Note","provenance":"LiveTopology",
+                "states":[{"valid_from":10,"valid_to":20},{"valid_from":30,"valid_to":18446744073709551615}]}],
+                "edges":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(graph.time_bounds(), Some((10, i64::MAX)));
+    }
+
+    #[test]
+    fn governance_metadata_round_trips_and_extends_time_bounds() {
+        let graph: GraphData = serde_json::from_str(r#"{
+            "nodes":[{"id":"control","label":"Control","kind":"Note","provenance":"LiveTopology",
+                "valid_from":4,"valid_to":18446744073709551615,"drift":true,"completeness":"proven_absent"}],
+            "edges":[],
+            "metadata":{"epochs":[{"id":"pre","label":"Before","time":-2}]},
+            "witness_paths":[{"id":"example","source_node":"control","label":"Witness","completeness":"bounded"}]
+        }"#).unwrap();
+        assert_eq!(
+            graph.nodes[0].completeness,
+            Some(Completeness::ProvenAbsent)
+        );
+        assert!(graph.nodes[0].drift);
+        assert_eq!(
+            graph.witness_paths[0].completeness,
+            Some(Completeness::Bounded)
+        );
+        assert_eq!(graph.time_bounds(), Some((-2, i64::MAX)));
+        assert_eq!(
+            serde_json::from_str::<GraphData>(&serde_json::to_string(&graph).unwrap()).unwrap(),
+            graph
+        );
+        assert!(
+            serde_json::from_str::<DisplayConfig>(r#"{"highlight_drift":true}"#)
+                .unwrap()
+                .highlight_drift
+        );
+    }
 
     #[test]
     fn older_graph_json_and_partial_configs_keep_defaults() {

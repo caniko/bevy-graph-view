@@ -220,6 +220,11 @@ fn louvain_partitions_sparse_bridge_cliques_in_stable_id_order() {
                 timestamp: None,
                 weight,
                 directed: true,
+                id: None,
+                valid_from: None,
+                valid_to: None,
+                completeness: None,
+                drift: false,
             })
         };
         for c in 0..count {
@@ -621,7 +626,7 @@ fn time_eras(graph: &GraphData, order: &[usize]) -> Vec<(String, Vec<usize>)> {
     let mut stamped = Vec::new();
     let mut undated = Vec::new();
     for &i in order {
-        if let Some(t) = graph.nodes[i].effective_timestamp() {
+        if let Some(t) = graph.nodes[i].timeline_timestamp() {
             stamped.push((t, i));
         } else {
             undated.push(i);

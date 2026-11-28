@@ -1,8 +1,8 @@
 # bevy-graph-view
 
-Interactive 3D temporal graphs for Bevy 0.20.1 or a host GUI. The default
-library does not start a window, install winit, or take over the host event
-loop. It needs a working GPU adapter and graphics driver through wgpu.
+Interactive 3D temporal graphs for Bevy 0.20.1 or a host GUI. By default, the
+library doesn't open a window, install winit, or take over the host event loop.
+It needs a working GPU adapter and graphics driver through wgpu.
 
 ```rust,no_run
 use bevy_graph_view::{GraphData, OffscreenConfig, OffscreenGraphRenderer};
@@ -19,21 +19,20 @@ let renderer = OffscreenGraphRenderer::spawn(OffscreenConfig {
 
 `spawn` returns before device initialization; handle `GraphEvent::Ready` and
 `GraphEvent::Error`. Upload each frame as tightly packed, top-to-bottom **sRGBA8**
-and draw its projected labels in an overlay. Frame dimensions are physical
-pixels; label positions, label radii, and pointer commands use logical pixels
-relative to the graph viewport. Subtract any letterboxing or offset and map
-the displayed image to `frame dimensions / scale_factor` before sending
-`PointerMove` or `PointerClick`. Supply the DPI scale in `OffscreenConfig` and
+and overlay its projected labels. Frames are sized in physical pixels. Label
+positions, label radii, and pointer commands use logical pixels relative to
+the graph viewport. Subtract any letterboxing or offset and map the displayed
+image to `frame dimensions / scale_factor` before sending `PointerMove` or
+`PointerClick`. Supply the DPI scale in `OffscreenConfig` and
 `GraphCommand::Resize`. Oversized render targets are scaled down proportionally.
-Drop the renderer to stop it; a
-driver stuck in native code can outlive the two-second join deadline.
-When the inbox is full, the renderer coalesces continuous input where possible
-and otherwise returns `Busy`. Drain events regularly; the bounded event queue
-drops stale hover events first.
+Drop the renderer to stop it; a driver stuck in native code can outlive the
+two-second join deadline. If the inbox fills, the renderer coalesces continuous
+input where possible and otherwise returns `Busy`. Drain events regularly;
+the bounded event queue drops stale hover events first.
 
-For native Bevy integration, add `GraphViewPlugin` after the 3D plugins, use the
-`GraphView` resource to queue commands, and consume `labels()`, `clusters()`, `stats()`, and
-`pop_event()`. The plugin uses the primary window unless the application
+In native Bevy apps, add `GraphViewPlugin` after the 3D plugins. Use the
+`GraphView` resource to queue commands, read `labels()`, `clusters()`, and
+`stats()`, and consume queued events with `pop_event()`. The plugin uses the primary window unless the app
 provides a `scene::GraphRenderTarget` resource. Events include hover, selection,
 cluster focus, and activation on double-click. Schedule input producers before
 `GraphViewAdvance` to apply commands in the same frame.
@@ -52,7 +51,7 @@ layouts, **R** resets the camera, and **Space** pauses or resumes physics.
 perspective, top, timeline-side, and front views. **H**, **A**, **C**, **B**, and
 **G** toggle hulls, arrows, curved edges, bloom, and the grid.
 
-JSON uses the [`GraphData`](src/model.rs) schema, for example:
+JSON input uses the [`GraphData`](src/model.rs) schema. For example:
 
 ```json
 {
@@ -78,15 +77,14 @@ activity at or before the playhead. Search dims nonmatches without hiding them.
 ## Clusters and local views
 
 The default view finds weighted communities and leaves singletons unclustered.
-Time and other
-filters update visible counts and bounds without changing community IDs. Use
-`SetClusterConfig` to group by folder, vault (`group`), node kind, or time era
-instead, or to turn clustering off. `CameraFocusCluster(id)` flies to a visible
-cluster, as does clicking a visible hull when no node is hit. The optional
-`screen_x` and `screen_y` in `RenderedFrame::clusters` are logical-pixel anchors
-for the host overlay.
+Time and other filters update visible counts and bounds without changing
+community IDs. Use `SetClusterConfig` to group by folder, vault (`group`),
+node kind, or time era, or to disable clustering. `CameraFocusCluster(id)`
+flies to a visible cluster, as does clicking a visible hull without hitting a
+node. The optional `screen_x` and `screen_y` in `RenderedFrame::clusters` are
+logical-pixel anchors for the host overlay.
 
-Search and color groups share the same case-insensitive query syntax. Terms
+Search and color groups share case-insensitive query syntax. Terms
 are ANDed, quotes keep spaces together, and `-` negates a term. For example,
 `#team path:"Daily Notes" -tag:draft kind:note orphan:false` matches linked
 notes under Daily Notes tagged `team` or a nested tag such as `team/platform`,
@@ -96,13 +94,15 @@ but not drafts. `path:` uses path metadata and falls back to the folder;
 
 Set `GraphFilter::local_depth` to a hop limit around the selected node (`0`
 shows only that node). If another filter hides the selection, the view falls
-back to the remaining graph. Hover changes the spotlight but not the local view. Projected
-node labels include hop distance and an sRGBA tint with fade in its alpha.
+back to the remaining graph. Hover changes the spotlight, not the local view.
+Projected node labels include hop distance and an sRGBA tint with fade in its
+alpha.
 
 ## Development
 
-Use Rust 1.98.1 (available via `nix develop` on Linux). `cargo test` includes a real
-offscreen GPU smoke test; a Vulkan software adapter works if hardware is unavailable.
+Use Rust 1.98.1 (available via `nix develop` on Linux). `cargo test` includes a
+real offscreen GPU smoke test; a Vulkan software adapter works if hardware is
+unavailable.
 
 ```sh
 cargo fmt --check

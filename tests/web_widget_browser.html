@@ -1,0 +1,209 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Graph widget browser tests</title>
+<style>body { margin: 0; }</style>
+<script type="importmap">
+{"imports":{"../web/bevy_graph_view.js":"data:text/javascript,export default async () => {}; export const start_widget = (...args) => globalThis.startMock(...args);"}}
+</script>
+<div id="stage"></div>
+<output id="result">RUNNING</output>
+<script type="module">
+const stage = document.querySelector("#stage");
+const result = document.querySelector("#result");
+const graphData = {
+  provenance: "synthetic",
+  nodes: [{ id: "oracle", label: "Oracle" }, { id: "guardian", label: "Guardian multisig" }],
+};
+const epochs = [
+  { id: "E1", label: "Epoch 1", focus_node: "oracle" },
+  { id: "E2", label: "Epoch 2", focus_node: "guardian" },
+  { id: "E3", label: "Epoch 3", focus_node: "oracle", summary: "LongUnbrokenTimelineSummary".repeat(10) },
+];
+let epochId, selected, now = 0, frameId = 0;
+const frames = new Map();
+Object.defineProperty(performance, "now", { value: () => now });
+window.requestAnimationFrame = callback => { frames.set(++frameId, callback); return frameId; };
+window.cancelAnimationFrame = id => frames.delete(id);
+function advance(ms = 0) {
+  now += ms;
+  for (const [id, callback] of [...frames]) {
+    if (frames.delete(id)) callback(now);
+  }
+}
+
+// Stub the WASM renderer, not the DOM or CSS. Epoch and selection changes feed the real HUD.
+const getContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function(kind, ...args) {
+  return kind === "webgl2" ? { isContextLost: () => false } : getContext.call(this, kind, ...args);
+};
+globalThis.startMock = () => {
+  selected = null;
+  epochId = undefined;
+  return {
+    epochs_json: () => JSON.stringify(epochs),
+    node_active_at_epoch: (id, epoch) => id !== "guardian" || epoch !== "E1",
+    set_epoch: id => { epochId = id; },
+    select_node: id => { selected = graphData.nodes.find(node => node.id === id); },
+    poll_hud_state: () => JSON.stringify({
+      selected: selected && {
+        ...selected, completeness: "exact", configured_summary: "LongUnbrokenInspectorText".repeat(20),
+        effective_summary: "Effective control".repeat(40),
+      },
+    }),
+    focus_node() {}, set_layout_mode() {}, set_theme_json() {}, resize() {}, unmount() {}, free() {},
+  };
+};
+
+function equal(actual, expected, message) {
+  if (actual !== expected) throw new Error(`${message}: expected ${expected}, got ${actual}`);
+}
+const $ = selector => stage.querySelector(selector);
+const button = text => [...stage.querySelectorAll("button")].find(el => el.textContent === text);
+const key = (el, value, repeat = false, mods = {}) => el.dispatchEvent(new KeyboardEvent("keydown", {
+  key: value, repeat, bubbles: true, cancelable: true, ...mods,
+}));
+function assertLayout() {
+  const panels = [".bgv-bar", ".bgv-inspector", ".bgv-bottom"];
+  const graph = $(".bgv").getBoundingClientRect();
+  let lastBottom = graph.top;
+  for (const selector of panels) {
+    const el = $(selector);
+    const box = el.getBoundingClientRect();
+    equal(box.height > 0 && box.top >= lastBottom && box.bottom <= graph.bottom, true, `${selector} vertical bounds`);
+    equal(box.left >= graph.left && box.right <= graph.right, true, `${selector} horizontal bounds`);
+    equal(el.scrollWidth <= el.clientWidth, true, `${selector} horizontal overflow`);
+    lastBottom = box.bottom;
+  }
+  for (const el of [stage, $(".bgv"), $(".bgv-hud")]) {
+    equal(el.scrollWidth <= el.clientWidth, true, `${el.className || el.id} horizontal overflow`);
+  }
+}
+
+try {
+  const { mount } = await import("../web/index.js");
+  const start = (props, reducedMotion) => mount(stage, { props: { graphData, ...props }, reducedMotion });
+  const reduced = new URLSearchParams(location.search).has("reduce");
+  equal(matchMedia("(prefers-reduced-motion: reduce)").matches, reduced, "browser motion preference");
+  for (const [initialEpoch, expected] of [["1", "E1"], [NaN, "E1"], [Infinity, "E1"], [-1, "E1"],
+    [99, "E3"], [1.5, "E1"], [1, "E2"]]) {
+    const widget = await start({ initialEpoch });
+    equal(epochId, expected, `initialEpoch=${initialEpoch}`);
+    widget.unmount();
+  }
+  for (const [props, hostReduced, shouldPlay] of [
+    [{}, undefined, false], [{ autoplay: "true" }, undefined, false],
+    [{ autoplay: true }, undefined, !reduced], [{ autoplay: true }, true, false],
+  ]) {
+    const widget = await start(props, hostReduced);
+    equal(epochId, "E1", "initial epoch");
+    equal(Boolean(button("Pause")), shouldPlay, "playback starts only when opted in without reduced motion");
+    advance(3201);
+    equal(epochId, shouldPlay ? "E2" : "E1", "epoch after playback interval");
+    widget.unmount();
+  }
+
+  const interactive = await start();
+  const next = $(".bgv-primary");
+  const canvas = $("canvas");
+  const slider = $("input");
+  equal(next.textContent, "Next: Epoch 2 →", "initial CTA");
+  button("Play").click();
+  next.click();
+  equal(epochId, "E2", "CTA advances");
+  equal(selected.id, "guardian", "CTA follows epoch focus");
+  advance(3201);
+  equal(epochId, "E2", "CTA stops playback");
+  equal(next.textContent, "Next: Epoch 3 →", "next CTA updates");
+  next.click();
+  equal(epochId, "E3", "CTA reaches final epoch");
+  equal(next.textContent, "Restart at Epoch 1", "final CTA offers restart");
+  next.click();
+  equal(epochId, "E1", "restart returns to first epoch");
+
+  canvas.focus();
+  equal(document.activeElement, canvas, "canvas receives focus");
+  for (const [value, expected] of [["ArrowLeft", "E1"], ["ArrowRight", "E2"], ["ArrowLeft", "E1"],
+    ["End", "E3"], ["ArrowRight", "E3"], ["Home", "E1"]]) {
+    equal(key(canvas, value), false, `${value} cancels page scrolling`);
+    equal(epochId, expected, `${value} navigates`);
+    equal(slider.getAttribute("aria-valuetext"), epochs.find(epoch => epoch.id === expected).label, `${value} updates slider`);
+  }
+  equal(key(canvas, "ArrowRight", false, { altKey: true }), true, "Alt+ArrowRight does not cancel browser navigation");
+  equal(epochId, "E1", "Alt+ArrowRight leaves epoch unchanged");
+  equal(key(canvas, " "), false, "Space cancels page scrolling");
+  equal(Boolean(button("Pause")), true, "Space starts playback");
+  equal(key(canvas, " ", true), false, "held Space still cancels scrolling");
+  equal(Boolean(button("Pause")), true, "held Space does not retoggle playback");
+  key(canvas, " ");
+  equal(Boolean(button("Play")), true, "Space pauses playback");
+  key(canvas, "Escape");
+  equal(document.activeElement !== canvas, true, "Escape blurs the canvas");
+  slider.focus();
+  equal(key(slider, "ArrowRight"), true, "widget does not intercept arrows on slider");
+  slider.value = "2";
+  slider.dispatchEvent(new Event("input"));
+  equal(epochId, "E3", "slider remains operable");
+  next.focus();
+  equal(key(next, " "), true, "widget does not intercept Space on button");
+  button("Epoch 1").click();
+  equal(epochId, "E1", "epoch button remains operable");
+  button("Guardian multisig").click();
+  equal(selected.id, "guardian", "quick focus remains operable");
+  equal(epochId, "E2", "quick focus resolves an active epoch");
+
+  next.click();
+  advance();
+  assertLayout();
+  stage.style.width = "390px";
+  equal(stage.clientWidth, 390, "fixed-width host");
+  assertLayout();
+  equal(Math.round($(".bgv-inspector").getBoundingClientRect().width), $(".bgv-bar").offsetWidth,
+    "inspector uses the full narrow row");
+  const narrowCanvas = $("canvas");
+  const narrowBox = narrowCanvas.getBoundingClientRect();
+  equal(document.elementFromPoint(narrowBox.x + narrowBox.width / 2, narrowBox.y + narrowBox.height / 2),
+    narrowCanvas, "narrow canvas center remains unobstructed");
+  narrowCanvas.focus();
+  equal(parseFloat(getComputedStyle(narrowCanvas).outlineOffset) < 0, true, "canvas focus ring stays inside bounds");
+  interactive.unmount();
+  const luminance = color => {
+    const [r, g, b] = color.match(/\d+/g).slice(0, 3).map(v => {
+      const c = Number(v) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  for (const theme of [
+    { scheme: "dark", ink: "#dde8f0", accent: "currentColor" },
+    { scheme: "dark", ink: "#dde8f0", accent: "var(--unset, currentColor)" },
+    { scheme: "dark", ink: "#686868", accent: "currentColor" },
+  ]) {
+    const themed = await mount(stage, { props: { graphData }, theme });
+    const ctaStyle = getComputedStyle($(".bgv-primary"));
+    equal(contrastRatio(ctaStyle.color, ctaStyle.backgroundColor) >= 4.5, true,
+      `CTA contrast >= 4.5 for ${JSON.stringify(theme)} (${ctaStyle.color} on ${ctaStyle.backgroundColor})`);
+    themed.unmount();
+  }
+  const savedEpochs = epochs.splice(0, epochs.length);
+  for (const count of [0, 1]) {
+    epochs.splice(0, epochs.length, ...savedEpochs.slice(0, count));
+    const staticWidget = await start();
+    const staticCanvas = $("canvas");
+    staticCanvas.focus();
+    for (const k of ["ArrowLeft", "ArrowRight", "Home", "End", " "]) {
+      equal(key(staticCanvas, k), true, `${count}-epoch graph does not intercept ${k}`);
+    }
+    equal($(".bgv-primary").hidden, true, `${count}-epoch graph hides primary CTA`);
+    equal($(".bgv-hint").textContent, "On the graph: Esc leave.", `${count}-epoch graph hides timeline key hint`);
+    staticWidget.unmount();
+  }
+  epochs.splice(0, epochs.length, ...savedEpochs);
+  result.textContent = `PASS ${innerWidth}×${innerHeight}, 390px host, reduced motion ${reduced}`;
+} catch (error) {
+  result.textContent = `FAIL: ${error.stack}`;
+}
+</script>

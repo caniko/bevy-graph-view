@@ -6,32 +6,46 @@ let contextLost = false;
 let nextCanvas = 0;
 
 const css = `
-.bgv { position:relative; min-height:480px; height:clamp(480px,72vh,760px);
+.bgv { position:relative; container-type:inline-size;
   isolation:isolate; overflow:hidden; border-radius:16px; border:1px solid var(--bgv-line);
   background:var(--bgv-bg); color:var(--bgv-ink); font:500 13px/1.4 system-ui,sans-serif; }
 .bgv canvas { position:absolute; inset:0; display:block; width:100%!important;
   height:100%!important; touch-action:pan-y; }
 .bgv :focus-visible { outline:2px solid var(--bgv-accent); outline-offset:2px; }
-.bgv-bar,.bgv-bottom,.bgv-inspector { position:absolute; z-index:2; padding:8px;
-  border:1px solid var(--bgv-line); border-radius:12px; background:var(--bgv-panel); }
-.bgv-bar { inset:10px 10px auto; }
-.bgv-bottom { inset:auto 10px 10px; }
+.bgv canvas:focus-visible { outline-offset:-3px; }
+.bgv-hud { position:relative; display:grid; grid-template-columns:minmax(0,1fr);
+  grid-template-rows:auto minmax(200px,1fr) auto; min-height:clamp(480px,72vh,760px);
+  box-sizing:border-box; gap:8px; padding:10px; pointer-events:none; }
+.bgv-viewport { position:absolute; inset:0; pointer-events:auto; overflow:hidden; }
+.bgv-bar,.bgv-bottom,.bgv-inspector { position:relative; z-index:1; padding:8px; min-width:0; overflow-wrap:anywhere;
+  pointer-events:auto; border:1px solid var(--bgv-line); border-radius:12px;
+  background:var(--bgv-panel); }
+.bgv-bar { grid-row:1; }
+.bgv-bottom { grid-row:3; }
 .bgv-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
 .bgv button,.bgv-pill { font:inherit; padding:4px 9px; border:1px solid var(--bgv-line);
   border-radius:999px; color:inherit; background:var(--bgv-bg); }
 .bgv button { cursor:pointer; }
 .bgv button[aria-pressed="true"],.bgv-pill { color:var(--bgv-accent); border-color:currentColor; }
 .bgv button[aria-pressed="true"] { background:var(--bgv-accent-soft); }
+.bgv button.bgv-primary { background:var(--bgv-cta-bg); color:var(--bgv-accent-text);
+  border-color:var(--bgv-cta-bg); font-weight:750; max-width:100%; }
 .bgv input { flex:1; min-width:100px; accent-color:var(--bgv-accent); }
 .bgv-labels { position:absolute; inset:0; pointer-events:none; overflow:hidden; }
 .bgv-labels span { position:absolute; top:0; left:0; padding:1px 5px; border-radius:5px;
   max-width:160px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
   background:var(--bgv-panel); color:var(--bgv-ink); }
 .bgv-labels .selected { color:var(--bgv-accent); font-weight:750; }
-.bgv-inspector { right:10px; top:64px; bottom:auto; width:min(290px,90%);
-  box-sizing:border-box; max-height:55%; overflow:auto; }
+.bgv-inspector { grid-row:2; justify-self:end; align-self:start; width:min(290px,100%);
+  box-sizing:border-box; max-height:200px; overflow:auto; }
+@container (max-width:640px) {
+  .bgv-hud { grid-template-rows:auto minmax(220px,1fr) auto auto; }
+  .bgv-viewport { position:relative; inset:auto; grid-row:2; min-height:220px; border-radius:12px; }
+  .bgv-inspector { grid-row:3; width:100%; max-height:128px; }
+  .bgv-bottom { grid-row:4; }
+}
 .bgv-inspector h3,.bgv-inspector p,.bgv-inspector ul { margin:6px 0; }
-.bgv-epoch { color:var(--bgv-muted); margin:4px 0; }
+.bgv-epoch,.bgv-hint { color:var(--bgv-muted); margin:4px 0; }
 .bgv [data-drift="true"] { color:var(--warm); }
 .bgv [data-status="bounded"] { color:var(--gold); }
 .bgv [data-status="unresolved"] { color:var(--bgv-secondary); }
@@ -146,6 +160,7 @@ export async function mount(container, ctx) {
   // ctx = { id, wasmUrl, assetBaseUrl, props, theme, reducedMotion, signal }
   const signal = ctx.signal;
   signal?.throwIfAborted();
+  const prefersReducedMotion = Boolean(ctx.reducedMotion) || matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (isContextLost()) throw new Error("WebGL2 context lost");
   const probe = document.createElement("canvas");
   if (typeof probe.getContext === "function") {
@@ -204,15 +219,17 @@ export async function mount(container, ctx) {
     canvas.setAttribute("aria-label", "3D graph. Drag to orbit; Shift-drag or right-drag to pan.");
     canvas.addEventListener("webglcontextlost", () => { contextLost = true; });
   }
-  root.append(canvas);
-  const labels = add(root, "div", null, "bgv-labels");
+  const hud = add(root, "div", null, "bgv-hud");
+  const viewport = add(hud, "div", null, "bgv-viewport");
+  viewport.append(canvas);
+  const labels = add(viewport, "div", null, "bgv-labels");
   labels.setAttribute("aria-hidden", "true");
   const labelSlots = Array.from({ length: 24 }, () => {
     const el = add(labels, "span");
     el.hidden = true;
     return el;
   });
-  const bar = add(root, "div", null, "bgv-bar bgv-row");
+  const bar = add(hud, "div", null, "bgv-bar bgv-row");
   const orbital = button(bar, "Orbital 3D", () => setMode("orbital"));
   const timeline = button(bar, "Timeline 3D", () => setMode("timeline"));
   const driftButton = button(bar, "Disclosure Drift", () => {
@@ -226,12 +243,15 @@ export async function mount(container, ctx) {
   button(bar, "+", () => widget.wheel_zoom(1));
   button(bar, "−", () => widget.wheel_zoom(-1));
   if (graph.provenance === "synthetic") add(bar, "span", "Synthetic Demo", "bgv-pill");
-  const inspector = add(root, "aside", null, "bgv-inspector");
+  const inspector = add(hud, "aside", null, "bgv-inspector");
   inspector.hidden = true;
   inspector.setAttribute("aria-label", "Control inspector");
-  const bottom = add(root, "div", null, "bgv-bottom");
+  const bottom = add(hud, "div", null, "bgv-bottom");
   const scrub = add(bottom, "div", null, "bgv-row");
-  const play = button(scrub, "Pause", () => setPlaying(!playing));
+  const next = button(scrub, "", () => seek(slot + 1 < epochs.length ? slot + 1 : 0));
+  next.className = "bgv-primary";
+  next.hidden = true;
+  const play = button(scrub, "Play", () => setPlaying(!playing));
   const slider = add(scrub, "input");
   slider.type = "range";
   slider.min = "0";
@@ -240,14 +260,18 @@ export async function mount(container, ctx) {
   const epochNote = add(bottom, "div", null, "bgv-epoch");
   const jumps = add(bottom, "div", null, "bgv-row");
   const chips = add(bottom, "div", null, "bgv-row");
+  const hint = add(bottom, "p", "On the graph: Esc leave.", "bgv-hint");
+  const hintId = `${canvas.id}-keys`;
+  hint.setAttribute("id", hintId);
+  canvas.setAttribute("aria-describedby", hintId);
   if (graph.metadata?.disclaimer) bottom.title = graph.metadata.disclaimer;
 
   let epochs, jumpButtons;
   let widget, observer, raf, lastHud, lastDetails, nextEpoch, pointer, dprQuery;
   let visible = true, playing = false, mounted = true, drift = false, slot = 0;
   const size = () => [
-    Math.max(1, Math.round(root.clientWidth)),
-    Math.max(1, Math.round(root.clientHeight)),
+    Math.max(1, Math.round(viewport.clientWidth)),
+    Math.max(1, Math.round(viewport.clientHeight)),
     window.devicePixelRatio || 1,
   ];
   const dark = theme => {
@@ -268,12 +292,20 @@ export async function mount(container, ctx) {
         (globalThis.CSS?.supports?.("color", token) ?? Boolean(parseCssColor(token)));
       root.style.setProperty(`--bgv-${key}`, valid ? token : defaults[i]);
     });
+    const bg = parseCssColor(theme?.paper, colorContext) ?? parseCssColor(theme?.surface, colorContext) ??
+      (isDark ? [8 / 255, 10 / 255, 13 / 255, 1] : [0.91, 0.94, 0.97, 1]);
+    const accent = parseCssColor(theme?.accent, colorContext);
+    const cta = accent ?? parseRgbColor(defaults[5]);
+    const mix = [0, 1, 2].map(i => cta[i] * cta[3] + bg[i] * (1 - cta[3]));
+    const lum = mix.reduce((sum, c, i) => sum + [0.2126, 0.7152, 0.0722][i] *
+      (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4), 0);
+    const ctaHex = `rgb(${mix.map(c => Math.round(c * 255)).join(" ")})`;
+    root.style.setProperty("--bgv-cta-bg", ctaHex);
+    root.style.setProperty("--bgv-accent-text", (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05) ? "#000" : "#fff");
     root.style.setProperty("--warm", isDark ? "#ff9b83" : "#9e2c1f");
     root.style.setProperty("--gold", isDark ? "#ffd180" : "#78510b");
-    const accent = parseCssColor(theme?.accent, colorContext);
     widget?.set_theme_json(JSON.stringify({
-      background: parseCssColor(theme?.paper, colorContext) ?? parseCssColor(theme?.surface, colorContext) ??
-        (isDark ? [8 / 255, 10 / 255, 13 / 255, 1] : [0.91, 0.94, 0.97, 1]),
+      background: bg,
       ...(accent && { selected: accent, hovered: accent }),
     }));
   }
@@ -296,7 +328,16 @@ export async function mount(container, ctx) {
     jumpButtons.forEach((el, i) => pressed(el, i === index));
     widget.set_epoch(epoch.id);
     epochNote.textContent = epoch.summary ?? "";
+    if (epochs.length > 1) {
+      next.textContent = index + 1 < epochs.length
+        ? `Next: ${epochs[index + 1].label} →`
+        : `Restart at ${epochs[0].label}`;
+    }
     if (follow && epoch.focus_node) focus(epoch.focus_node);
+  }
+  function seek(index) {
+    setPlaying(false);
+    if (index !== slot) jump(index, true);
   }
   function drawHud(state) {
     labelSlots.forEach((el, i) => {
@@ -437,12 +478,16 @@ export async function mount(container, ctx) {
   try {
     container.replaceChildren(root);
     widget = start_widget(`#${CSS.escape(canvas.id)}`, graphJson, ...size(),
-      dark(ctx.theme), Boolean(ctx.reducedMotion));
+      dark(ctx.theme), prefersReducedMotion);
     onThemeChange(ctx.theme);
     epochs = JSON.parse(widget.epochs_json() ?? "[]");
     slider.max = String(Math.max(0, epochs.length - 1));
     slider.disabled = epochs.length < 2;
     play.disabled = slider.disabled;
+    next.hidden = slider.disabled;
+    hint.textContent = slider.disabled
+      ? "On the graph: Esc leave."
+      : "On the graph: ←/→ step · Home/End jump · Space play/pause · Esc leave.";
     jumpButtons = epochs.map((epoch, i) => button(jumps, epoch.label, () => {
       setPlaying(false);
       jump(i, true);
@@ -462,11 +507,12 @@ export async function mount(container, ctx) {
       });
     }
     setMode("orbital");
-    jump(0, true);
-    setPlaying(!ctx.reducedMotion);
+    const initialEpoch = ctx.props?.initialEpoch;
+    jump(Number.isInteger(initialEpoch) ? Math.max(0, Math.min(initialEpoch, epochs.length - 1)) : 0, true);
+    setPlaying(ctx.props?.autoplay === true && !prefersReducedMotion);
     const resize = () => { if (mounted) widget.resize(...size()); };
     observer = new ResizeObserver(resize);
-    observer.observe(root);
+    observer.observe(viewport);
     const watchDpr = () => {
       dprQuery = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
       on(dprQuery, "change", () => { resize(); watchDpr(); }, { once: true });
@@ -502,11 +548,26 @@ export async function mount(container, ctx) {
     on(canvas, "wheel", e => {
       if (!(e.ctrlKey || e.metaKey || document.activeElement === canvas)) return;
       e.preventDefault();
-      const factor = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? root.clientHeight : 1;
+      const factor = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? viewport.clientHeight : 1;
       widget.wheel_zoom(Math.max(-4, Math.min(4, -e.deltaY * factor * 0.012)));
     }, { passive: false });
     on(canvas, "keydown", e => {
-      if (e.key === "Escape") canvas.blur();
+      if (e.key === "Escape") { canvas.blur(); return; }
+      if (epochs.length < 2 || e.altKey || e.ctrlKey || e.metaKey) return;
+      let index;
+      switch (e.key) {
+        case "ArrowLeft": index = Math.max(0, slot - 1); break;
+        case "ArrowRight": index = Math.min(epochs.length - 1, slot + 1); break;
+        case "Home": index = 0; break;
+        case "End": index = epochs.length - 1; break;
+        case " ":
+          e.preventDefault();
+          if (!e.repeat) setPlaying(!playing);
+          return;
+        default: return;
+      }
+      e.preventDefault();
+      seek(index);
     });
     await waitForRenderer(widget, signal);
     signal?.throwIfAborted();

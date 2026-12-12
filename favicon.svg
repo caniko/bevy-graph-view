@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="bevy-graph-view">
+  <rect width="64" height="64" rx="14" fill="#211A32"/>
+  <path d="m16 20 27-6 7 21-26 14-8-29 34 15" fill="none" stroke="#A8B1FF" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M10 17l9-4 4 9-9 4ZM38 9h10v10H38Zm7 21h10v10H45Z" fill="#A8B1FF"/>
+  <path d="m24 40 9 9-9 9-9-9Z" fill="#FF9BA6"/>
+</svg>

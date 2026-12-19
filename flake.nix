@@ -2,7 +2,7 @@
   description = "Bevy temporal graph viewer and Rust development shell";
 
   inputs = {
-    harbor-rs.url = "git+https://github.com/caniko/harbor-rs.git?ref=trunk&rev=fbb4f0c146cb70d1f4c7baf1837b2dd6f84c2c2d";
+    harbor-rs.url = "git+https://github.com/caniko/harbor-rs.git?ref=trunk&rev=d43ae828e6c33744f744b1d84df8e632c6cee4a9";
     nixpkgs.follows = "harbor-rs/nixpkgs";
   };
 
